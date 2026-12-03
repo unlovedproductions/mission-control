@@ -460,6 +460,19 @@ def _product_info_from_shadowcast_body(body: dict) -> Optional[tuple[dict, str]]
     return info, style
 
 
+def _shadowcast_openai_compat_base_url(ollama_url: str) -> str:
+    """Map Mission Control's native Ollama root to ShadowCast's OpenAI-compat base.
+
+    ShadowCast readiness probes ``{base_url}/models``. Ollama exposes that under
+    ``/v1`` (e.g. ``http://localhost:11434/v1/models``). Posting the native root
+    alone makes every ``/api/generate`` fail with 503 after clobbering SC config.
+    """
+    root = (ollama_url or "").strip().rstrip("/") or "http://localhost:11434"
+    if root.endswith("/v1"):
+        return root
+    return f"{root}/v1"
+
+
 async def _configure_shadowcast_llm(
     client: httpx.AsyncClient, config: dict, model: str
 ) -> None:
@@ -468,7 +481,9 @@ async def _configure_shadowcast_llm(
         json={
             "provider": "ollama",
             "api_key": "",
-            "base_url": config.get("ollama_url", "http://localhost:11434"),
+            "base_url": _shadowcast_openai_compat_base_url(
+                config.get("ollama_url", "http://localhost:11434")
+            ),
             "model": model,
         },
         headers=_service_headers(config),
@@ -507,15 +522,11 @@ async def _resolve_shadowcast_product_info(
         info = _normalized_to_generate_product_info(stored_info)
         style = _normalize_content_style(info.get("content_style") or "honest_review")
         info["content_style"] = style
-        if not allow_thin and _is_thin_product_info(info):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Product '{product['name']}' has thin product_info. "
-                    "Re-import from APF after enrichment completes."
-                ),
-            )
-        return info, style
+        # Thin stored info must fall through to token / enriched_payload.
+        # create_video_job already queues when enriched_payload exists; refusing
+        # here left jobs failing after queue despite usable enrichment.
+        if allow_thin or not _is_thin_product_info(info):
+            return info, style
 
     apf_import_token = product["apf_import_token"] or ""
     if apf_import_token:
