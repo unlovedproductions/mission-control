@@ -1347,21 +1347,37 @@ async def run_video_job(job_id: str):
             conn.commit()
 
             if sc_status == "complete":
-                # Fetch results
+                # Fetch results. A non-200 must NOT mark the job completed with
+                # empty paths — that orphaned real ShadowCast outputs behind a
+                # false success in Mission Control.
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     r = await client.get(f"{config['shadowcast_url']}/api/results/{sc_job_id}")
-                    result = r.json() if r.status_code == 200 else {}
+                if r.status_code != 200:
+                    continue
+                try:
+                    result = r.json()
+                except Exception:
+                    continue
+                if not isinstance(result, dict):
+                    continue
 
                 # Extract video paths from results
                 short_path = ""
                 long_path = ""
-                hooks = result.get("results", {})
+                hooks = result.get("results") or {}
+                if not isinstance(hooks, dict):
+                    hooks = {}
                 for hook_data in hooks.values():
                     videos = hook_data.get("videos", {}) if isinstance(hook_data, dict) else {}
                     if "short_form" in videos:
                         short_path = f"{config['shadowcast_url']}/api/download/{sc_job_id}/{videos['short_form']}"
                     if "long_form" in videos:
                         long_path = f"{config['shadowcast_url']}/api/download/{sc_job_id}/{videos['long_form']}"
+
+                if not short_path and not long_path:
+                    raise Exception(
+                        f"ShadowCast job {sc_job_id} reported complete but returned no video paths"
+                    )
 
                 progress_meta["results_summary"] = {
                     k: {"videos": v.get("videos", {})} for k, v in hooks.items() if isinstance(v, dict)
