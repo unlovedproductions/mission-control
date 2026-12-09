@@ -76,6 +76,9 @@ npm install
 npm run dev
 ```
 
+The Vite dev server runs on port 3100 and proxies `/api/*` to the FastAPI
+backend at `http://localhost:8100`.
+
 ### 3. Open Dashboard
 
 Navigate to **http://localhost:3100**
@@ -134,18 +137,51 @@ The backend exposes a REST API on port 8100:
 | `/api/apf/credentials` | GET/PUT | Marketplace API key status / save |
 | `/api/shadowcast/hooks` | GET | ShadowCast hook types |
 | `/api/shadowcast/content-styles` | GET | ShadowCast content styles |
+| `/api/shadowcast/providers` | GET | ShadowCast provider/TTS metadata |
 | `/api/jobs` | GET/POST | List/create video jobs (hooks, style, model) |
 | `/api/jobs/{id}` | GET/DELETE | Get/delete a job |
 | `/api/calendar` | GET/POST | List/create calendar events |
+| `/api/calendar/{id}/status` | PUT | Update calendar event status |
+| `/api/calendar/{id}` | DELETE | Delete calendar event |
 | `/api/analytics/overview` | GET | Dashboard statistics |
 | `/api/activity` | GET | Activity log |
+
+### Common Request Payloads
+
+Import products from APF:
+
+```json
+{ "marketplace": "clickbank", "limit": 20 }
+```
+
+Create a video job:
+
+```json
+{
+  "product_id": "product-uuid",
+  "job_type": "both",
+  "script_model": "llama3.1:8b",
+  "hook_types": ["curiosity", "listicle"],
+  "content_style": "honest_review",
+  "audio_enabled": true,
+  "audio_mood": "auto",
+  "use_tts": false,
+  "tts_provider": "auto",
+  "tts_voice": null
+}
+```
+
+Valid `job_type` values are `short`, `long`, and `both`. If `hook_types` is not
+provided, Mission Control falls back to `default_hook_types`; if
+`content_style` is omitted, it uses the product recommendation or
+`default_content_style`.
 
 ## Default Configuration
 
 | Setting | Default Value |
 |---|---|
 | ShadowCast URL | `http://localhost:8000` |
-| APF URL | `http://localhost:3000` |
+| APF URL | `http://localhost:3001` in backend seed config |
 | Ollama URL | `http://localhost:11434` |
 | Script Model | `llama3.1:8b` |
 | Analysis Model | `llama3.1:8b` |
@@ -154,15 +190,19 @@ The backend exposes a REST API on port 8100:
 | Default Hooks | `curiosity` |
 | Default Content Style | `honest_review` |
 
+**APF port pitfall:** `scripts/start-ecosystem.sh` reports APF on port 3000 and
+the frontend Settings reset also uses `http://localhost:3000`. If APF shows
+offline, set the APF URL in Settings to the port your APF process actually uses.
+
 ## Operator Workflow
 
 1. **Scrape APF** — Product Pipeline → Scrape APF (per marketplace)
 2. **Import** — pulls `products.list` + `shadowCastPayload`, normalizes via ShadowCast
 3. **Review** — open product detail, check review brief + recommended style
-4. **Approve** — mark product approved before queuing video
-5. **Create job** — pick hooks, style, model; MC sets ShadowCast LLM config then `/api/generate`
-6. **Track** — Video Queue shows progress; download when complete
-7. **Schedule** — completed jobs → Add to Calendar
+4. **Approve or reject** — update product status from the detail drawer
+5. **Create job** — pick format, hooks, style, model, music/SFX, and optional TTS; MC sets ShadowCast LLM config then calls `/api/generate`
+6. **Track** — Video Queue polls active jobs every 5 seconds and shows progress from ShadowCast
+7. **Schedule** — completed jobs → Add to Calendar, or create calendar events manually
 
 APF service-key auth uses `APF_USER_ID` (default `1`) so `products.list` returns scraped products.
 
@@ -206,7 +246,7 @@ mission-control/
 |---|---|
 | Ollama shows "Offline" | Run `ollama serve` in a terminal |
 | ShadowCast shows "Offline" | Start ShadowCast: `cd shadowcast && python app.py` |
-| APF shows "Offline" | Start APF: `cd apf && npm run dev` |
+| APF shows "Offline" | Start APF: `cd apf && npm run dev`, then verify the APF URL in Settings matches the running port |
 | Model pull fails | Check disk space and internet connection |
 | Video job fails | Check ShadowCast logs for render errors |
 | Port conflict | Change ports in Settings or vite.config.ts |
