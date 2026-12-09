@@ -10,12 +10,15 @@ import httpx
 import asyncio
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import sqlite3
 import time
 import uuid
+
+SERVICE_URL_CONFIG_KEYS = frozenset({"shadowcast_url", "apf_url"})
 
 # ── App Setup ─────────────────────────────────────────────────────────
 app = FastAPI(
@@ -328,6 +331,16 @@ def _normalized_to_generate_product_info(normalized: dict) -> dict:
         normalized.get("content_style") or normalized.get("contentStyle") or "honest_review"
     )
 
+    image_url = (
+        normalized.get("image_url")
+        or normalized.get("imageUrl")
+        or normalized.get("product_image")
+        or normalized.get("productImage")
+        or ""
+    )
+    amazon_url = normalized.get("amazon_url") or normalized.get("amazonUrl") or ""
+    coupon_code = normalized.get("coupon_code") or normalized.get("couponCode") or ""
+
     return {
         "product_name": normalized.get("product_name") or normalized.get("productName") or "",
         "niche": normalized.get("niche") or "General",
@@ -346,6 +359,9 @@ def _normalized_to_generate_product_info(normalized: dict) -> dict:
         "series_name": normalized.get("series_name") or normalized.get("seriesName") or "",
         "price_comparison": normalized.get("price_comparison") or normalized.get("priceComparison") or "",
         "content_style": content_style,
+        "image_url": image_url,
+        "amazon_url": amazon_url,
+        "coupon_code": coupon_code,
     }
 
 
@@ -400,9 +416,31 @@ def _local_product_info(product) -> dict:
     }
 
 
-def _service_headers(config: dict) -> dict:
-    secret = config.get("internal_service_secret", "")
+def _is_loopback_service_url(url: str) -> bool:
+    """True when URL host is loopback — required before forwarding service secrets."""
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    return (
+        host in ("localhost", "127.0.0.1", "::1")
+        or host.endswith(".localhost")
+        or host.startswith("127.")
+    )
+
+
+def _service_headers(config: dict, target_url: str = "") -> dict:
+    """
+    Forward X-Service-Key / APF session cookie only to loopback targets.
+
+    Unauthenticated PUT /api/config can point shadowcast_url/apf_url at an
+    attacker host; without this gate the next job/import would exfiltrate
+    INTERNAL_SERVICE_SECRET (and the APF session cookie) to that host.
+    """
     headers = {}
+    if not _is_loopback_service_url(target_url):
+        return headers
+    secret = config.get("internal_service_secret", "")
     if secret:
         headers["X-Service-Key"] = secret
     cookie = (config.get("apf_session_cookie") or "").strip()
@@ -420,10 +458,11 @@ def _parse_trpc_response(data: dict):
 
 async def _apf_trpc_get(client: httpx.AsyncClient, config: dict, procedure: str, input_data: dict):
     trpc_input = json.dumps({"json": input_data})
+    apf_url = config["apf_url"]
     r = await client.get(
-        f"{config['apf_url']}/api/trpc/{procedure}",
+        f"{apf_url}/api/trpc/{procedure}",
         params={"input": trpc_input},
-        headers=_service_headers(config),
+        headers=_service_headers(config, apf_url),
     )
     if r.status_code != 200:
         return None
@@ -431,10 +470,11 @@ async def _apf_trpc_get(client: httpx.AsyncClient, config: dict, procedure: str,
 
 
 async def _apf_trpc_post(client: httpx.AsyncClient, config: dict, procedure: str, input_data: dict):
+    apf_url = config["apf_url"]
     r = await client.post(
-        f"{config['apf_url']}/api/trpc/{procedure}",
+        f"{apf_url}/api/trpc/{procedure}",
         json={"json": input_data},
-        headers=_service_headers(config),
+        headers=_service_headers(config, apf_url),
     )
     if r.status_code != 200:
         return None
@@ -463,15 +503,16 @@ def _product_info_from_shadowcast_body(body: dict) -> Optional[tuple[dict, str]]
 async def _configure_shadowcast_llm(
     client: httpx.AsyncClient, config: dict, model: str
 ) -> None:
+    sc_url = config["shadowcast_url"]
     r = await client.post(
-        f"{config['shadowcast_url']}/api/config",
+        f"{sc_url}/api/config",
         json={
             "provider": "ollama",
             "api_key": "",
             "base_url": config.get("ollama_url", "http://localhost:11434"),
             "model": model,
         },
-        headers=_service_headers(config),
+        headers=_service_headers(config, sc_url),
     )
     if r.status_code != 200:
         raise Exception(
@@ -518,10 +559,11 @@ async def _resolve_shadowcast_product_info(
         return info, style
 
     apf_import_token = product["apf_import_token"] or ""
+    sc_url = config["shadowcast_url"]
     if apf_import_token:
         r = await client.get(
-            f"{config['shadowcast_url']}/api/import-apf/direct/{apf_import_token}",
-            headers=_service_headers(config),
+            f"{sc_url}/api/import-apf/direct/{apf_import_token}",
+            headers=_service_headers(config, sc_url),
         )
         if r.status_code == 200:
             resolved = _product_info_from_shadowcast_body(r.json())
@@ -532,9 +574,9 @@ async def _resolve_shadowcast_product_info(
     if enriched_payload:
         try:
             r = await client.post(
-                f"{config['shadowcast_url']}/api/import-apf/direct",
+                f"{sc_url}/api/import-apf/direct",
                 json=enriched_payload,
-                headers=_service_headers(config),
+                headers=_service_headers(config, sc_url),
             )
         except Exception as e:
             raise HTTPException(
@@ -660,10 +702,11 @@ async def _normalize_and_store_enrichment(
     apf_import_token = ""
     if enriched_payload:
         try:
+            sc_url = config["shadowcast_url"]
             r = await client.post(
-                f"{config['shadowcast_url']}/api/import-apf/direct",
+                f"{sc_url}/api/import-apf/direct",
                 json=enriched_payload,
-                headers=_service_headers(config),
+                headers=_service_headers(config, sc_url),
             )
             if r.status_code == 200:
                 body = r.json()
@@ -740,6 +783,16 @@ async def get_all_config():
 async def update_config(update: ConfigUpdate):
     if update.key not in CONFIG_ALLOWLIST:
         raise HTTPException(status_code=400, detail=f"Unknown config key: {update.key}")
+    # Unauthenticated Settings can otherwise point service URLs at an attacker
+    # host and harvest X-Service-Key on the next job/import.
+    if update.key in SERVICE_URL_CONFIG_KEYS and not _is_loopback_service_url(update.value):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{update.key} must be a loopback URL (localhost / 127.0.0.1) "
+                "to prevent service-secret exfiltration"
+            ),
+        )
     conn = get_db()
     conn.execute(
         "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
@@ -1303,10 +1356,11 @@ async def run_video_job(job_id: str):
                 "tts_voice": job_options.get("tts_voice"),
             }
 
+            sc_url = config["shadowcast_url"]
             r = await client.post(
-                f"{config['shadowcast_url']}/api/generate",
+                f"{sc_url}/api/generate",
                 json=generate_payload,
-                headers=_service_headers(config),
+                headers=_service_headers(config, sc_url),
             )
             if r.status_code != 200:
                 raise Exception(f"ShadowCast generation failed: {r.status_code} - {r.text[:200]}")
@@ -1347,21 +1401,37 @@ async def run_video_job(job_id: str):
             conn.commit()
 
             if sc_status == "complete":
-                # Fetch results
+                # Fetch results. A non-200 must NOT mark the job completed with
+                # empty paths — that orphaned real ShadowCast outputs behind a
+                # false success in Mission Control.
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     r = await client.get(f"{config['shadowcast_url']}/api/results/{sc_job_id}")
-                    result = r.json() if r.status_code == 200 else {}
+                if r.status_code != 200:
+                    continue
+                try:
+                    result = r.json()
+                except Exception:
+                    continue
+                if not isinstance(result, dict):
+                    continue
 
                 # Extract video paths from results
                 short_path = ""
                 long_path = ""
-                hooks = result.get("results", {})
+                hooks = result.get("results") or {}
+                if not isinstance(hooks, dict):
+                    hooks = {}
                 for hook_data in hooks.values():
                     videos = hook_data.get("videos", {}) if isinstance(hook_data, dict) else {}
                     if "short_form" in videos:
                         short_path = f"{config['shadowcast_url']}/api/download/{sc_job_id}/{videos['short_form']}"
                     if "long_form" in videos:
                         long_path = f"{config['shadowcast_url']}/api/download/{sc_job_id}/{videos['long_form']}"
+
+                if not short_path and not long_path:
+                    raise Exception(
+                        f"ShadowCast job {sc_job_id} reported complete but returned no video paths"
+                    )
 
                 progress_meta["results_summary"] = {
                     k: {"videos": v.get("videos", {})} for k, v in hooks.items() if isinstance(v, dict)
