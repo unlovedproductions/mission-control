@@ -10,6 +10,7 @@ import httpx
 import asyncio
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
+from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -400,6 +401,19 @@ def _local_product_info(product) -> dict:
     }
 
 
+def _is_loopback_url(url: str) -> bool:
+    """True when URL host is loopback (localhost / 127.x / ::1)."""
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower()
+    except Exception:
+        return False
+    return (
+        host in ("localhost", "127.0.0.1", "::1")
+        or host.endswith(".localhost")
+        or host.startswith("127.")
+    )
+
+
 def _service_headers(config: dict) -> dict:
     secret = config.get("internal_service_secret", "")
     headers = {}
@@ -463,12 +477,18 @@ def _product_info_from_shadowcast_body(body: dict) -> Optional[tuple[dict, str]]
 async def _configure_shadowcast_llm(
     client: httpx.AsyncClient, config: dict, model: str
 ) -> None:
+    ollama_url = config.get("ollama_url", "http://localhost:11434")
+    if not _is_loopback_url(ollama_url):
+        raise Exception(
+            "Refusing ShadowCast LLM config: ollama_url must be loopback "
+            f"(got {ollama_url!r})"
+        )
     r = await client.post(
         f"{config['shadowcast_url']}/api/config",
         json={
             "provider": "ollama",
             "api_key": "",
-            "base_url": config.get("ollama_url", "http://localhost:11434"),
+            "base_url": ollama_url,
             "model": model,
         },
         headers=_service_headers(config),
@@ -740,6 +760,17 @@ async def get_all_config():
 async def update_config(update: ConfigUpdate):
     if update.key not in CONFIG_ALLOWLIST:
         raise HTTPException(status_code=400, detail=f"Unknown config key: {update.key}")
+    # Unauthenticated Settings can otherwise point ollama_url at an attacker host.
+    # analyze_product posts product data there; _configure_shadowcast_llm pushes it
+    # into ShadowCast as the global LLM base_url (prompt exfil + script injection).
+    if update.key == "ollama_url" and not _is_loopback_url(update.value):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "ollama_url must be a loopback URL (localhost / 127.0.0.1) "
+                "to prevent LLM traffic hijack and product-data exfiltration"
+            ),
+        )
     conn = get_db()
     conn.execute(
         "INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)",
@@ -974,10 +1005,19 @@ Provide a brief analysis covering:
 4. Recommended video style (comparison, review, tutorial, etc.)
 5. Potential concerns or red flags"""
 
+    ollama_url = config.get("ollama_url", "http://localhost:11434")
+    if not _is_loopback_url(ollama_url):
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail="ollama_url must be loopback before product analysis",
+        )
+
+    prior_status = product["status"] or "new"
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             r = await client.post(
-                f"{config['ollama_url']}/api/generate",
+                f"{ollama_url}/api/generate",
                 json={
                     "model": config.get("default_analysis_model", "llama3.1:8b"),
                     "prompt": prompt,
@@ -986,14 +1026,18 @@ Provide a brief analysis covering:
             )
             if r.status_code == 200:
                 analysis = r.json().get("response", "")
+                # Do not clobber approved/rejected workflow state on re-analyze.
+                next_status = (
+                    prior_status if prior_status in ("approved", "rejected") else "analyzed"
+                )
                 conn.execute(
-                    "UPDATE products SET ai_analysis = ?, status = 'analyzed' WHERE id = ?",
-                    (analysis, product_id),
+                    "UPDATE products SET ai_analysis = ?, status = ? WHERE id = ?",
+                    (analysis, next_status, product_id),
                 )
                 conn.commit()
                 conn.close()
                 log_activity("product_analyzed", product["name"])
-                return {"status": "ok", "analysis": analysis}
+                return {"status": "ok", "analysis": analysis, "product_status": next_status}
             conn.close()
             raise HTTPException(status_code=502, detail=f"Ollama returned {r.status_code}")
     except HTTPException:
