@@ -166,7 +166,11 @@ export default function Products() {
       const result = await api.analyzeProduct(id)
       await fetchProducts()
       if (selectedProduct?.id === id) {
-        setSelectedProduct({ ...selectedProduct, ai_analysis: result.analysis, status: 'analyzed' })
+        setSelectedProduct({
+          ...selectedProduct,
+          ai_analysis: result.analysis,
+          status: result.product_status || selectedProduct.status || 'analyzed',
+        })
       }
     } catch (e: any) {
       alert(`Analysis failed: ${e.message}`)
