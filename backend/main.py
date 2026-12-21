@@ -463,15 +463,39 @@ def _product_info_from_shadowcast_body(body: dict) -> Optional[tuple[dict, str]]
 async def _configure_shadowcast_llm(
     client: httpx.AsyncClient, config: dict, model: str
 ) -> None:
+    """Align ShadowCast's active Ollama model with this job.
+
+    ShadowCast /api/config is process-global and replaces the full LLMConfig.
+    GET /api/providers only exposes has_api_key (bool), never the secret — so any
+    re-POST for openai/lmstudio/custom would wipe the live API key. Skip the
+    hard reset when the active provider is not ollama; leave that setup intact.
+    """
+    sc_url = config["shadowcast_url"]
+    headers = _service_headers(config)
+
+    current_provider = "ollama"
+    try:
+        probe = await client.get(f"{sc_url}/api/providers", headers=headers)
+        if probe.status_code == 200:
+            current = (probe.json() or {}).get("current") or {}
+            current_provider = (current.get("provider") or "ollama").strip().lower()
+    except Exception:
+        # Probe failed — fall through to ollama configure (legacy local default).
+        current_provider = "ollama"
+
+    if current_provider != "ollama":
+        # Preserve cloud/custom credentials; MC script_model is not applied.
+        return
+
     r = await client.post(
-        f"{config['shadowcast_url']}/api/config",
+        f"{sc_url}/api/config",
         json={
             "provider": "ollama",
             "api_key": "",
             "base_url": config.get("ollama_url", "http://localhost:11434"),
             "model": model,
         },
-        headers=_service_headers(config),
+        headers=headers,
     )
     if r.status_code != 200:
         raise Exception(
