@@ -10,7 +10,7 @@ import httpx
 import asyncio
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import sqlite3
@@ -409,6 +409,33 @@ def _service_headers(config: dict) -> dict:
     if cookie:
         headers["Cookie"] = f"app_session_id={cookie}" if "=" not in cookie else cookie
     return headers
+
+
+def _is_loopback_client(request: Request) -> bool:
+    """True when the HTTP client is loopback (local Settings UI / curl on box)."""
+    host = ""
+    if request.client is not None:
+        host = (request.client.host or "").strip().lower()
+    if not host:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1") or host.startswith("127.")
+
+
+def _require_loopback_client(request: Request, *, action: str) -> None:
+    """
+    Mission Control binds 0.0.0.0 with no auth. Credential writes use the stored
+    INTERNAL_SERVICE_SECRET as X-Service-Key and APF treats that as the admin
+    service user — so a LAN caller could overwrite Digistore/ClickBank/etc keys.
+    Restrict those mutations to loopback clients.
+    """
+    if not _is_loopback_client(request):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"{action} is only allowed from loopback "
+                "(localhost / 127.0.0.1) to prevent marketplace API key overwrite"
+            ),
+        )
 
 
 def _parse_trpc_response(data: dict):
@@ -1094,7 +1121,8 @@ async def get_apf_credentials():
 
 
 @app.put("/api/apf/credentials")
-async def save_apf_credential(req: CredentialSave):
+async def save_apf_credential(request: Request, req: CredentialSave):
+    _require_loopback_client(request, action="APF credential save")
     config = get_config()
     async with httpx.AsyncClient(timeout=10.0) as client:
         result = await _apf_trpc_post(
