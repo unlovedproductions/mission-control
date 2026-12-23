@@ -349,6 +349,62 @@ def _normalized_to_generate_product_info(normalized: dict) -> dict:
     }
 
 
+def _resolve_video_download_paths(
+    hooks: Any,
+    sc_job_id: str,
+    shadowcast_url: str,
+    preferred_hook_order: Optional[List[str]] = None,
+) -> tuple:
+    """
+    Map ShadowCast per-hook video filenames to download URLs.
+
+    Multi-hook jobs return one videos map per hook. The DB only stores a single
+    short_form_path / long_form_path, so iterating hooks.values() and overwriting
+    silently drops every hook except the last. Prefer the first requested hook
+    that produced a video, and keep full per-hook URLs in results_summary.
+    """
+    if not isinstance(hooks, dict):
+        hooks = {}
+
+    base = str(shadowcast_url or "").rstrip("/")
+    results_summary: Dict[str, Any] = {}
+    for hook_name, hook_data in hooks.items():
+        if not isinstance(hook_data, dict):
+            continue
+        videos = hook_data.get("videos") or {}
+        if not isinstance(videos, dict):
+            videos = {}
+        entry: Dict[str, Any] = {"videos": dict(videos)}
+        short_name = videos.get("short_form") or ""
+        long_name = videos.get("long_form") or ""
+        if short_name:
+            entry["short_form_url"] = f"{base}/api/download/{sc_job_id}/{short_name}"
+        if long_name:
+            entry["long_form_url"] = f"{base}/api/download/{sc_job_id}/{long_name}"
+        results_summary[str(hook_name)] = entry
+
+    short_path = ""
+    long_path = ""
+    order: List[str] = []
+    if preferred_hook_order:
+        for hook in preferred_hook_order:
+            key = str(hook)
+            if key in results_summary and key not in order:
+                order.append(key)
+    order.extend([key for key in results_summary if key not in order])
+
+    for hook_name in order:
+        entry = results_summary[hook_name]
+        if not short_path and entry.get("short_form_url"):
+            short_path = entry["short_form_url"]
+        if not long_path and entry.get("long_form_url"):
+            long_path = entry["long_form_url"]
+        if short_path and long_path:
+            break
+
+    return short_path, long_path, results_summary
+
+
 def _local_product_info(product) -> dict:
     brief = _json_loads(product["review_brief"], {})
     competitors = _json_loads(product["competitors"], [])
@@ -1352,20 +1408,15 @@ async def run_video_job(job_id: str):
                     r = await client.get(f"{config['shadowcast_url']}/api/results/{sc_job_id}")
                     result = r.json() if r.status_code == 200 else {}
 
-                # Extract video paths from results
-                short_path = ""
-                long_path = ""
+                # Extract video paths from results (preserve every hook, not last-wins)
                 hooks = result.get("results", {})
-                for hook_data in hooks.values():
-                    videos = hook_data.get("videos", {}) if isinstance(hook_data, dict) else {}
-                    if "short_form" in videos:
-                        short_path = f"{config['shadowcast_url']}/api/download/{sc_job_id}/{videos['short_form']}"
-                    if "long_form" in videos:
-                        long_path = f"{config['shadowcast_url']}/api/download/{sc_job_id}/{videos['long_form']}"
-
-                progress_meta["results_summary"] = {
-                    k: {"videos": v.get("videos", {})} for k, v in hooks.items() if isinstance(v, dict)
-                }
+                short_path, long_path, results_summary = _resolve_video_download_paths(
+                    hooks,
+                    sc_job_id,
+                    config["shadowcast_url"],
+                    preferred_hook_order=hook_types if isinstance(hook_types, list) else None,
+                )
+                progress_meta["results_summary"] = results_summary
                 conn.execute(
                     """UPDATE video_jobs SET
                     status = 'completed',
@@ -1419,6 +1470,21 @@ async def get_job(job_id: str):
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: str):
     conn = get_db()
+    job = conn.execute("SELECT id, status FROM video_jobs WHERE id = ?", (job_id,)).fetchone()
+    if not job:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Job not found")
+    # Deleting an in-flight row orphans ShadowCast outputs: the background
+    # poller UPDATE becomes a no-op and completed videos are unreachable.
+    if job["status"] in ("queued", "generating_script", "rendering"):
+        conn.close()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot delete job while status is '{job['status']}'. "
+                "Wait for completion or failure before deleting."
+            ),
+        )
     conn.execute("DELETE FROM video_jobs WHERE id = ?", (job_id,))
     conn.commit()
     conn.close()
