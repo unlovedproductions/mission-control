@@ -20,10 +20,22 @@ interface Job {
   completed_at: string
 }
 
+type HookResultSummary = {
+  videos?: Record<string, string>
+  short_form_url?: string
+  long_form_url?: string
+}
+
 function parseJobMeta(job: Job) {
   try {
-    const raw = job.job_options || job.script_json
-    return raw ? JSON.parse(raw) : {}
+    const options = job.job_options ? JSON.parse(job.job_options) : {}
+    const script = job.script_json ? JSON.parse(job.script_json) : {}
+    // job_options is always set at create time and was shadowing script_json,
+    // which holds live progress + results_summary. Merge with script winning.
+    return {
+      ...(typeof options === 'object' && options ? options : {}),
+      ...(typeof script === 'object' && script ? script : {}),
+    }
   } catch {
     return {}
   }
@@ -182,6 +194,11 @@ export default function Jobs() {
       {selectedJob && (() => {
         const meta = parseJobMeta(selectedJob)
         const hooks = meta.hook_types || []
+        const resultsSummary = (meta.results_summary || {}) as Record<string, HookResultSummary>
+        const hookEntries = Object.entries(resultsSummary)
+        const hasPerHookDownloads = hookEntries.some(
+          ([, entry]) => entry?.short_form_url || entry?.long_form_url
+        )
         return (
           <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" onClick={() => setSelectedJob(null)}>
             <div className="bg-brand-card border border-brand-border rounded-xl max-w-2xl w-full max-h-[80vh] overflow-y-auto p-6" onClick={(e) => e.stopPropagation()}>
@@ -228,19 +245,41 @@ export default function Jobs() {
                 </div>
               )}
 
-              {selectedJob.short_form_path && (
-                <div className="mb-2 bg-brand-surface rounded-lg p-3">
-                  <a href={selectedJob.short_form_path} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-brand-accent hover:underline">
-                    <Download className="w-4 h-4" /> Download short form
-                  </a>
+              {hasPerHookDownloads ? (
+                <div className="space-y-3 mb-4">
+                  {hookEntries.map(([hookName, entry]) => (
+                    <div key={hookName} className="bg-brand-surface rounded-lg p-3 space-y-2">
+                      <p className="text-xs text-brand-text-dim uppercase tracking-wide">{hookName.replace(/_/g, ' ')}</p>
+                      {entry.short_form_url && (
+                        <a href={entry.short_form_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-brand-accent hover:underline mr-4">
+                          <Download className="w-4 h-4" /> Short form
+                        </a>
+                      )}
+                      {entry.long_form_url && (
+                        <a href={entry.long_form_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-brand-accent hover:underline">
+                          <Download className="w-4 h-4" /> Long form
+                        </a>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              )}
-              {selectedJob.long_form_path && (
-                <div className="mb-4 bg-brand-surface rounded-lg p-3">
-                  <a href={selectedJob.long_form_path} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-brand-accent hover:underline">
-                    <Download className="w-4 h-4" /> Download long form
-                  </a>
-                </div>
+              ) : (
+                <>
+                  {selectedJob.short_form_path && (
+                    <div className="mb-2 bg-brand-surface rounded-lg p-3">
+                      <a href={selectedJob.short_form_path} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-brand-accent hover:underline">
+                        <Download className="w-4 h-4" /> Download short form
+                      </a>
+                    </div>
+                  )}
+                  {selectedJob.long_form_path && (
+                    <div className="mb-4 bg-brand-surface rounded-lg p-3">
+                      <a href={selectedJob.long_form_path} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 text-sm text-brand-accent hover:underline">
+                        <Download className="w-4 h-4" /> Download long form
+                      </a>
+                    </div>
+                  )}
+                </>
               )}
 
               <div className="flex items-center gap-3 pt-4 border-t border-brand-border">
